@@ -18,15 +18,16 @@ Stop if: `ok:` is not printed. Say "open Wolfpack once and finish setup", then e
 
 ## 2. Install the plug-in
 ```bash
-mkdir -p "$H/plugins"; D="$(mktemp -d)"; cd "$D"
-U=https://github.com/1uk4/wolfpack/releases/download/plugin-claude-subscription
-curl -fsSLO "$U/claude-subscription-latest.tgz" && curl -fsSLO "$U/claude-subscription-latest.tgz.sha256"
+# The plug-in comes as two files sent with the app: claude-subscription-latest.tgz and claude-subscription-latest.tgz.sha256.
+# Ask where they were saved if they are not in ~/Downloads.
+mkdir -p "$H/plugins"; cd "${PLUGIN_DIR:-$HOME/Downloads}"
+test -f claude-subscription-latest.tgz -a -f claude-subscription-latest.tgz.sha256 && echo found
 shasum -a 256 -c claude-subscription-latest.tgz.sha256
 rm -rf "$H/plugins/claude-subscription"
 tar -xzf claude-subscription-latest.tgz -C "$H/plugins"
 test -f "$H/plugins/claude-subscription/package.json" && echo installed
 ```
-Stop if: a download fails, `shasum` does not say `OK`, or `installed` is missing. Do not run npm/pnpm inside the folder (it carries its own node_modules).
+Stop if: `found` is not printed (ask for the two files), `shasum` does not say `OK`, or `installed` is missing. Do not run npm/pnpm inside the folder (it carries its own node_modules).
 
 ## 3. Find Claude Code
 ```bash
