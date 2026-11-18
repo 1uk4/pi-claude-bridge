@@ -38,7 +38,7 @@ echo "node: ${N:-not needed}"
 Stop if: `P` is empty. Say "install Claude Code first". Stop if `N` is needed but empty (Claude Code is a node script and no `node` is on PATH).
 
 ## 4. Token and paths into keys.env
-Ask the human to run `claude setup-token` in a terminal (it opens the browser; they sign in) and to paste the printed token when you run the next block. Do not capture or echo it.
+Ask the human to open a NEW Terminal tab (not inside this Claude Code session), type `claude setup-token`, press Enter and approve in the browser. Tell them, before they start: **"when the browser says it worked, come back to the Terminal tab and do not close or clear it: a long line starting with `sk-ant-` is printed there. Copy that whole line."** The token is printed once and saved nowhere; if they missed it, they run `claude setup-token` again (safe to repeat, each run makes a fresh one-year token). Pro or Max both work. Then paste the token when you run the next block. Do not capture or echo it.
 ```bash
 read -rs -p "Paste token: " T; echo
 printf '%s' "$T" | grep -Eq '^[!-~]+$' && ! printf '%s' "$T" | grep -q "[\"'\\\$#]" && echo "token ok" || echo "token has characters keys.env cannot hold"
