@@ -26,6 +26,8 @@ export function logicalFromMessages(messages: Array<{ role: string; content: unk
 
 export function logicalFromFile(path: string): Logical[] {
 	const out: Logical[] = [];
+	// message.id of the assistant record that opened the trailing assistant turn (see the fold below).
+	let asstId: string | undefined;
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		if (!line) continue;
 		let rec: any;
@@ -36,6 +38,21 @@ export function logicalFromFile(path: string): Logical[] {
 		// aborted turn). The transcript side drops those too (convert.ts, aborted turns).
 		if (rec.isMeta || rec.isApiErrorMessage || rec.message.model === "<synthetic>") continue;
 		if (rec.type === "assistant" && !(Array.isArray(rec.message.content) && rec.message.content.some((b: any) => b?.type === "text" && b.text || b?.type === "tool_use"))) continue;
+		// Claude Code writes one assistant record per content block of ONE API message (same message.id),
+		// and the deny hook's tool_result lands between the blocks: a(t1) u(d1) a(t2) u(d2). That is one
+		// logical turn a[t1,t2] u[d1,d2], as in the transcript. Fold a same-id assistant record back into
+		// the turn it continues, but only across a user message that holds nothing but tool_results.
+		if (rec.type === "assistant") {
+			const id = typeof rec.message.id === "string" ? rec.message.id : undefined;
+			const gap = out[out.length - 1], turn = out[out.length - 2];
+			if (id && id === asstId && gap?.role === "user" && gap.toolResultIds.length && turn?.role === "assistant") {
+				out.pop();
+				pushLogical(out, "assistant", rec.message.content); // merges into `turn`
+				out.push(gap); // later denials merge into it
+				continue;
+			}
+			asstId = id;
+		}
 		pushLogical(out, rec.message.role, rec.message.content);
 	}
 	return out;

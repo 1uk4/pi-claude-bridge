@@ -1,7 +1,7 @@
 // Stateless provider: one query per round, driven by a fake queryFn (no subscription use).
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, existsSync, rmSync, utimesSync, writeFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, utimesSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createSession, getSessionPath } from "cc-session-io";
@@ -280,6 +280,36 @@ describe("session store", () => {
 		assert.equal(f.calls[0].prompt, "also do X");
 		assert.ok(!log.some((l) => l.includes("rebuilding")), log.join("|"));
 		assert.deepEqual(toolResults(p).map((b) => b.content), ["R1", "R2"]);
+	});
+
+	// Claude Code writes one assistant record per content block of ONE API message (same message.id), and the
+	// deny hook's denial lands between them: a(ta) u(da) a(tb) u(db). That is one logical turn, not two.
+	const seedSplit = (piId, ids, msgIds) => {
+		const p = getSessionPath(cliSessionId(piId), sessionDir, claudeDir);
+		const recs = [{ type: "user", message: { role: "user", content: "add things" } }];
+		ids.forEach((id, i) => {
+			recs.push({ type: "assistant", message: { id: msgIds[i], role: "assistant", model: "sonnet", content: [{ type: "tool_use", id, name: PREFIX + "add", input: {} }] } });
+			recs.push({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "denied by hook", is_error: true }] } });
+		});
+		mkdirSync(dirname(p), { recursive: true });
+		writeFileSync(p, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+		return p;
+	};
+
+	it("parallel calls written as one assistant record per block (denials interleaved): verified and patched, no rebuild", async () => {
+		const p = seedSplit("split", ["ta", "tb"], ["msg_1", "msg_1"]);
+		const f = okFake();
+		const { streams, log } = withDebug(f.queryFn);
+		await run(streams, [sys, user("add things"), asst("ta", "tb"), res("ta", "R1"), res("tb", "R2")], { sessionId: "split" });
+		assert.ok(!log.some((l) => l.includes("rebuilding")), log.join("|"));
+		assert.deepEqual(toolResults(p).map((b) => b.content), ["R1", "R2"]);
+	});
+
+	it("two separate assistant messages in the file (different message ids) against one parallel turn in the transcript -> still rebuilds", async () => {
+		seedSplit("split2", ["ta", "tb"], ["msg_1", "msg_2"]);
+		const { streams, log } = withDebug(okFake().queryFn);
+		await run(streams, [sys, user("add things"), asst("ta", "tb"), res("ta", "R1"), res("tb", "R2")], { sessionId: "split2" });
+		assert.ok(log.some((l) => l.includes("rebuilding session") && l.includes("message count")), log.join("|"));
 	});
 
 	it("mismatch (different tool_use ids / message count) -> rebuild, reason reported", async () => {
