@@ -43,12 +43,12 @@ export function sanitizeToolId(id: string, cache: Map<string, string>): string {
 export function mapPiToolNameToSdk(name: string, customToolNameToSdk?: Map<string, string>): string {
 	if (!name) return "";
 	const normalized = name.toLowerCase();
-	// Pi history holds pi tool names. Our own SDK prefix can only reach here by
-	// feeding already-converted names back through the conversion, and prefixing
-	// twice invents a tool nobody serves.
-	if (normalized.startsWith(MCP_TOOL_PREFIX)) {
-		throw new Error(`mapPiToolNameToSdk: "${name}" is already an SDK tool name — pi history holds pi tool names`);
-	}
+	// Pi history holds pi tool names, but a persisted call can carry our SDK
+	// prefix: a model that names a tool by its SDK form gets an "is not
+	// available" result, and that call and result are history. Pass such a name
+	// through unchanged: prefixing twice invents a tool nobody serves, and
+	// throwing makes every later turn of that conversation fail.
+	if (normalized.startsWith(MCP_TOOL_PREFIX)) return name;
 	if (!customToolNameToSdk) return PI_TO_SDK_TOOL_NAME[normalized] ?? pascalCase(name);
 	return customToolNameToSdk.get(name) ?? customToolNameToSdk.get(normalized) ?? `${MCP_TOOL_PREFIX}${name}`;
 }
