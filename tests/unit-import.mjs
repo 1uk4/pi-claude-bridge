@@ -278,12 +278,16 @@ describe("message structure", () => {
 			["mcp__custom-tools__read", "mcp__custom-tools__bash", "mcp__custom-tools__AskClaude"]);
 	});
 
-	it("tool name mapping: an SDK name in pi history is a double mapping, not a tool", () => {
+	it("tool name mapping: an SDK name in pi history passes through, never prefixed twice", () => {
 		const msgs = [
 			{ role: "assistant", content: [{ type: "toolCall", id: "a", name: "mcp__custom-tools__bash", arguments: {} }] },
+			{ role: "toolResult", toolCallId: "a", toolName: "mcp__custom-tools__bash", content: [{ type: "text", text: "Tool mcp__custom-tools__bash is not available" }], isError: true },
 		];
-		assert.throws(() => convert(msgs), /already an SDK tool name/);
-		assert.throws(() => convert(msgs, new Map()), /already an SDK tool name/);
+		for (const map of [undefined, new Map()]) {
+			const text = JSON.stringify(convert(msgs, map));
+			assert.ok(text.includes('"mcp__custom-tools__bash"'), text);
+			assert.ok(!text.includes("mcp__custom-tools__mcp__custom-tools__"), text);
+		}
 	});
 
 	it("tool name mapping: pi names → SDK names", () => {
