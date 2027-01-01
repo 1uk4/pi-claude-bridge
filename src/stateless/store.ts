@@ -1,8 +1,9 @@
 // Session-file store helpers: verify a file against pi's transcript, per-session
 // lock, and the idle sweep. Nothing here knows about the caller.
 
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /** One logical API message: consecutive same-role records are merged (Claude Code writes one record per block). */
 export interface Logical { role: string; toolUseIds: string[]; toolResultIds: string[] }
@@ -58,20 +59,58 @@ export function logicalFromFile(path: string): Logical[] {
 	return out;
 }
 
+/**
+ * Digest of the text of the first logical user message in pi's transcript (the leading run of
+ * user messages), whitespace ignored. It is kept beside the session file and compared with the
+ * next transcript's, never with the file: Claude Code may store a prompt in a form of its own,
+ * and that must not read as a changed conversation.
+ */
+export function firstUserDigest(messages: Array<{ role: string; content?: unknown }>): string {
+	const texts: string[] = [];
+	for (const m of messages) {
+		if (m.role === "system") continue;
+		if (m.role !== "user") break;
+		if (typeof m.content === "string") texts.push(m.content);
+		else if (Array.isArray(m.content)) for (const b of m.content as any[]) if (b?.type === "text") texts.push(b.text);
+	}
+	return createHash("sha256").update(texts.join(" ").replace(/\s+/g, " ").trim()).digest("hex");
+}
+
+const firstFor = (path: string) => `${path}.first`;
+
+/** Remember the digest the session file was last used with. */
+export function saveFirstUser(path: string, digest: string): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(firstFor(path), digest);
+}
+
+/** False only when a digest is on file and differs (a file from an older version has none). */
+function sameFirstUser(path: string, digest: string): boolean {
+	try { return readFileSync(firstFor(path), "utf8") === digest; } catch { return true; }
+}
+
+/** True when the file holds more than one exchange. A missing or unreadable file holds none. */
+export function holdsConversation(path: string): boolean {
+	try { return logicalFromFile(path).length > 2; } catch { return false; }
+}
+
 const sameSet = (a: string[], b: string[]) => a.length === b.length && new Set(a).size === new Set(b).size && a.every((x) => b.includes(x));
 
 /**
  * The verify rule. Returns undefined when the file matches, else the reason.
+ *  0. the first user message is the one the file was last used with (see firstUserDigest): a
+ *     compaction can replace only that message and leave the shape below unchanged;
  *  1. file has the same number of logical messages as the transcript (same roles in order);
  *  2. every logical message has the same tool_use ids and tool_result ids in both (non-conversation
  *     records in the file are skipped, see logicalFromFile);
  *  3. when the transcript ends in tool results: their ids equal those tool_use ids, and the
  *     file's trailing user message already holds a tool_result (denial) for each of them.
  */
-export function verifyAgainst(path: string, expected: Logical[], resultIds: string[]): string | undefined {
+export function verifyAgainst(path: string, expected: Logical[], resultIds: string[], firstUser: string): string | undefined {
 	let file: Logical[];
 	try { file = logicalFromFile(path); } catch (e: any) { return `file unreadable: ${e?.message ?? e}`; }
 	if (file.length !== expected.length) return `message count ${file.length} != transcript ${expected.length}`;
+	if (!sameFirstUser(path, firstUser)) return "first user message changed";
 	for (let i = 0; i < file.length; i++) {
 		if (file[i].role !== expected[i].role) return `role mismatch at message ${i}`;
 		if (!sameSet(file[i].toolUseIds, expected[i].toolUseIds)) return `tool_use ids differ at message ${i}`;
@@ -97,6 +136,7 @@ export function removeSessionFiles(path: string): void {
 	if (!path.endsWith(".jsonl")) return;
 	rmSync(path, { force: true });
 	rmSync(tempFor(path), { force: true });
+	rmSync(firstFor(path), { force: true });
 	rmSync(path.replace(/\.jsonl$/, ""), { recursive: true, force: true });
 }
 
@@ -136,11 +176,11 @@ export function sweepIdle(dir: string, ttlMs: number, now: number): number {
 	if (!(ttlMs > 0) || !existsSync(dir)) return 0;
 	let n = 0;
 	for (const name of readdirSync(dir)) {
-		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl(\.tmp)?$/i.test(name)) continue;
+		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl(\.tmp|\.first)?$/i.test(name)) continue;
 		const p = join(dir, name);
 		try {
 			if (now - statSync(p).mtimeMs <= ttlMs) continue;
-			if (name.endsWith(".tmp")) rmSync(p, { force: true });
+			if (!name.endsWith(".jsonl")) rmSync(p, { force: true });
 			else { removeSessionFiles(p); n++; }
 		} catch { /* raced with another delete */ }
 	}

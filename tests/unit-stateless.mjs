@@ -137,13 +137,12 @@ describe("stateless provider", () => {
 	it("abort: closes that query and ends with an 'aborted' error", async () => {
 		let closed = 0;
 		const queryFn = () => {
-			const it = { close: () => { closed++; release(); }, [Symbol.asyncIterator]() { return this; }, next: () => new Promise((r) => { release = () => r({ done: true, value: undefined }); }) };
+			const it = { close: () => { closed++; release(); }, [Symbol.asyncIterator]() { return this; }, next: () => new Promise((r) => { release = () => r({ done: true, value: undefined }); queueMicrotask(() => ac.abort()); }) };
 			return it;
 		};
 		let release;
 		const ac = new AbortController();
 		const s = mk(queryFn).streamSimple(MODEL, { messages: [sys, user("hi")] }, { sessionId: "ab", signal: ac.signal });
-		setTimeout(() => ac.abort(), 20);
 		const events = [];
 		for await (const e of s) events.push(e);
 		const last = events.at(-1);
@@ -392,6 +391,9 @@ describe("session store", () => {
 		const s = mk(fake([]).queryFn);
 		await s.forget("fg");
 		assert.equal(existsSync(pf), false); assert.equal(existsSync(pf + ".tmp"), false);
+		await run(mk(fake([start(), ...textBlock(0, "k"), delta("end_turn"), OK]).queryFn), [user("hi")], { sessionId: "fg" });
+		await s.forget("fg");
+		assert.equal(existsSync(pf + ".first"), false);
 
 		const old = seedDenied("old1", ["t"]), fresh = seedDenied("fresh1", ["t"]);
 		writeFileSync(old + ".tmp", "x");
@@ -513,6 +515,219 @@ describe("session store", () => {
 const assistantMsg = (id, content, extra = {}) => ({ type: "assistant", message: { id, role: "assistant", content, ...extra } });
 const tu = (id, input = { a: 1, b: 2 }, name = PREFIX + "add") => ({ type: "tool_use", id, name, input });
 const asErr = (msg) => ({ role: "assistant", stopReason: "error", errorMessage: msg });
+
+describe("requests without history under a conversation's session id", () => {
+	const summary = [{ role: "system", content: "summarise" }, user("Summarise the conversation.")];
+	const reply = (content) => ({ role: "assistant", content: [{ type: "text", text: content }], api: "x", provider: "p", model: "sonnet", usage: {}, stopReason: "stop", timestamp: 2 });
+	const done = () => [start(), ...textBlock(0, "ok"), delta("end_turn"), OK];
+	const fileOf = (id) => getSessionPath(cliSessionId(id), sessionDir, claudeDir);
+	const runIdOf = (call) => call.options.resume ?? call.options.sessionId;
+	const runFile = (call) => getSessionPath(runIdOf(call), sessionDir, claudeDir);
+	/** A finished conversation on file: user, tool call, result, closing reply. */
+	const seedFinished = (id) => {
+		const p = seedDenied(id, ["t1"]);
+		writeFileSync(p, readFileSync(p, "utf8") + JSON.stringify({ type: "assistant", message: { id: "m2", role: "assistant", content: [{ type: "text", text: "three" }] } }) + "\n");
+		return p;
+	};
+	const next = [user("add things"), asst("t1"), res("t1", "R"), reply("three"), user("and now?")];
+	/** Writes the file of a new session like Claude Code would, then behaves as `then` says. */
+	const writing = (then) => {
+		const calls = [];
+		const queryFn = (args) => {
+			calls.push(args);
+			const p = runFile(args);
+			mkdirSync(dirname(p), { recursive: true });
+			if (!args.options.resume) writeFileSync(p, JSON.stringify({ type: "user", message: { role: "user", content: args.prompt } }) + "\n");
+			return then(args);
+		};
+		return { queryFn, calls };
+	};
+	const answering = () => writing(() => (async function* () { yield* done(); })());
+
+	it("a summary leaves the file alone and nothing behind; the next round resumes without a rebuild", async () => {
+		const p = seedFinished("keep");
+		const original = readFileSync(p, "utf8");
+		const log = [], f = answering();
+		const streams = createStatelessStreams({ sessionDir, claudeDir, queryFn: f.queryFn, debug: (e) => { if (e.event === "note") log.push(e.msg); } });
+		const { msg } = await run(streams, summary, { sessionId: "keep" });
+		assert.equal(msg.stopReason, "stop");
+		assert.equal(readFileSync(p, "utf8"), original);
+		assert.notEqual(runIdOf(f.calls[0]), cliSessionId("keep"));
+		assert.equal(f.calls[0].options.persistSession, false);
+		assert.equal(existsSync(runFile(f.calls[0])), false);
+		await run(streams, next, { sessionId: "keep" });
+		assert.equal(f.calls[1].options.resume, cliSessionId("keep"));
+		assert.ok(!("persistSession" in f.calls[1].options));
+		assert.ok(!log.some((l) => l.startsWith("rebuilding")), log.join("|"));
+	});
+
+	it("the throwaway file is removed after an error, an abort and a timeout", async () => {
+		const hang = () => ({ close() {}, [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}) });
+		const aborting = (ac) => ({ ...hang(), next: () => { queueMicrotask(() => ac.abort()); return new Promise(() => {}); } });
+		const cases = { error: () => (async function* () { throw new Error("boom"); })(), abort: null, timeout: hang };
+		for (const [name, then] of Object.entries(cases)) {
+			const p = seedFinished(`side-${name}`), original = readFileSync(p, "utf8");
+			const ac = new AbortController(), f = writing(then ?? (() => aborting(ac)));
+			const streams = createStatelessStreams({ sessionDir, claudeDir, queryFn: f.queryFn, idleTimeoutMs: name === "timeout" ? 30 : 5000 });
+			const { msg } = await run(streams, summary, { sessionId: `side-${name}`, signal: ac.signal });
+			assert.equal(msg.stopReason, name === "abort" ? "aborted" : "error", name);
+			assert.notEqual(runIdOf(f.calls[0]), cliSessionId(`side-${name}`), name);
+			assert.equal(existsSync(runFile(f.calls[0])), false, name);
+			assert.equal(readFileSync(p, "utf8"), original, name);
+		}
+	});
+
+	it("summaries do not wait for a running round or for each other, and each gets its own session", async () => {
+		const p = seedFinished("busy");
+		let release; const gate = new Promise((r) => { release = r; });
+		const f = writing((args) => (async function* () { if (args.options.resume) await gate; yield* done(); })());
+		const streams = mk(f.queryFn);
+		const normal = run(streams, next, { sessionId: "busy" });
+		await new Promise((r) => setTimeout(r, 20));
+		const both = Promise.all([run(streams, summary, { sessionId: "busy" }), run(streams, summary, { sessionId: "busy" })]);
+		const first = await Promise.race([both.then(() => "summaries"), new Promise((r) => setTimeout(r, 500, "blocked"))]);
+		release();
+		await normal; await both;
+		assert.equal(first, "summaries");
+		assert.equal(new Set(f.calls.map(runIdOf)).size, 3);
+		assert.ok(existsSync(p));
+	});
+
+	it("normal rounds never turn persistence off: new, resumed and rebuilt sessions", async () => {
+		const f = answering(), streams = mk(f.queryFn);
+		await run(streams, [sys, user("one")], { sessionId: "norm" });
+		await run(streams, [sys, user("one"), reply("ok"), user("two")], { sessionId: "norm" });
+		await run(streams, [sys, user("another")], { sessionId: "norm" });
+		await run(streams, [sys, user("add things"), asst("t1"), res("t1", "R")], { sessionId: "norm" });
+		assert.equal(f.calls.length, 4);
+		assert.ok(f.calls.every((c) => !("persistSession" in c.options)));
+	});
+
+	const noted = (queryFn) => {
+		const events = [];
+		return { events, streams: createStatelessStreams({ sessionDir, claudeDir, queryFn, debug: (e) => events.push(e) }) };
+	};
+	const rebuilds = (events) => events.filter((e) => e.event === "note" && e.msg.startsWith("rebuilding")).map((e) => e.msg);
+
+	it("a compaction that only swaps the first message for a summary rebuilds", async () => {
+		const f = answering(), { streams, events } = noted(f.queryFn);
+		await run(streams, [user("long original question"), reply("a1"), user("u2")], { sessionId: "swap" });
+		await run(streams, [user("Summary of the earlier conversation."), reply("a1"), user("u2")], { sessionId: "swap" });
+		assert.equal(rebuilds(events).length, 1);
+		assert.match(rebuilds(events)[0], /first user message changed/);
+		const text = readFileSync(fileOf("swap"), "utf8");
+		assert.ok(text.includes("Summary of the earlier") && !text.includes("long original question"));
+	});
+
+	it("an unchanged conversation resumes, however the first message was stored", async () => {
+		const parts = (...p) => ({ role: "user", content: p, timestamp: 1 });
+		const firsts = {
+			plain: user("add things"),
+			image: parts({ type: "text", text: "what is this?" }, { type: "image", data: "AAAA", mimeType: "image/png" }),
+			imageOnly: parts({ type: "image", data: "AAAA", mimeType: "image/png" }),
+			spacing: user("  two\r\n\n\tlines   \n"),
+		};
+		for (const [name, first] of Object.entries(firsts)) {
+			// Written like the CLI writes a new session, with the prompt stored in a form of its own.
+			const calls = [];
+			const queryFn = (args) => {
+				calls.push(args);
+				if (!args.options.resume) {
+					const p = runFile(args);
+					mkdirSync(dirname(p), { recursive: true });
+					writeFileSync(p, [
+						{ type: "user", message: { role: "user", content: [{ type: "text", text: "<wrapper>rewritten</wrapper>" }] } },
+						{ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "ok" }] } },
+					].map((r) => JSON.stringify(r)).join("\n") + "\n");
+				}
+				return (async function* () { yield* done(); })();
+			};
+			const cli = noted(queryFn);
+			await run(cli.streams, [first], { sessionId: `cli-${name}` });
+			await run(cli.streams, [first, reply("ok"), user("more")], { sessionId: `cli-${name}` });
+			assert.equal(calls[1].options.resume, cliSessionId(`cli-${name}`), name);
+			assert.deepEqual(rebuilds(cli.events), [], name);
+			// Imported from the transcript.
+			const imp = noted(answering().queryFn);
+			await run(imp.streams, [first, reply("a1"), user("u2")], { sessionId: `imp-${name}` });
+			await run(imp.streams, [first, reply("a1"), user("u2")], { sessionId: `imp-${name}` });
+			assert.deepEqual(rebuilds(imp.events), [], name);
+		}
+	});
+
+	it("a sweep that takes the file just before a summary does not leave it running unlocked", async () => {
+		let t = Date.now(), release;
+		const gate = new Promise((r) => { release = r; });
+		const f = writing(() => (async function* () { await gate; yield* done(); })());
+		const streams = createStatelessStreams({ sessionDir, claudeDir, queryFn: f.queryFn, now: () => t });
+		const p = seedFinished("swept"), past = new Date(t - 8 * 86_400_000);
+		utimesSync(p, past, past);
+		t += 2 * 3_600_000;
+		const first = run(streams, summary, { sessionId: "swept" });
+		const second = run(streams, [sys, user("hi")], { sessionId: "swept" });
+		await new Promise((r) => setTimeout(r, 30));
+		const started = f.calls.length;
+		release();
+		await first; await second;
+		assert.equal(runIdOf(f.calls[0]), cliSessionId("swept"));
+		assert.equal(started, 1);
+	});
+
+	it("a summary arriving while the first long history is still being written leaves that file alone", async () => {
+		let release, written;
+		const gate = new Promise((r) => { release = r; });
+		const calls = [], p = fileOf("early");
+		const queryFn = (args) => {
+			calls.push(args);
+			return (async function* () {
+				if (calls.length === 1) {
+					await gate;
+					seedFinished("early");
+					written = readFileSync(p, "utf8");
+				}
+				yield* done();
+			})();
+		};
+		const streams = mk(queryFn);
+		const normal = run(streams, [sys, user("add things")], { sessionId: "early" });
+		const side = run(streams, summary, { sessionId: "early" });
+		await new Promise((r) => setTimeout(r, 30));
+		release();
+		await normal; await side;
+		assert.equal(calls[1].options.persistSession, false);
+		assert.equal(readFileSync(p, "utf8"), written);
+	});
+
+	it("round_start and round_end say when a round ran as a throwaway session, and under which id", async () => {
+		seedFinished("logged");
+		const f = answering(), { streams, events } = noted(f.queryFn);
+		await run(streams, summary, { sessionId: "logged" });
+		await run(streams, next, { sessionId: "logged" });
+		for (const name of ["round_start", "round_end"]) {
+			const [side, normal] = events.filter((e) => e.event === name);
+			assert.deepEqual([side.sessionId, side.throwaway, side.throwawayId], [cliSessionId("logged"), true, runIdOf(f.calls[0])], name);
+			assert.ok(!("throwaway" in normal), name);
+		}
+	});
+
+	it("after a reset of a long conversation the next round does not resume the old history", async () => {
+		seedFinished("reset");
+		const f = answering(), streams = mk(f.queryFn);
+		await run(streams, [user("fresh start")], { sessionId: "reset" });
+		await run(streams, [user("fresh start"), reply("hello"), user("next")], { sessionId: "reset" });
+		const text = readFileSync(fileOf("reset"), "utf8");
+		assert.ok(text.includes("fresh start"));
+		assert.ok(!text.includes("add things"));
+	});
+
+	it("a new first message replaces a one-exchange file, which a later round could otherwise resume", async () => {
+		const f = answering(), streams = mk(f.queryFn);
+		await run(streams, [user("old topic"), reply("old answer"), user("x")], { sessionId: "short" });
+		await run(streams, [user("new topic")], { sessionId: "short" });
+		assert.equal(runIdOf(f.calls[1]), cliSessionId("short"));
+		assert.ok(!readFileSync(fileOf("short"), "utf8").includes("old topic"));
+	});
+});
 
 describe("stateless robustness: ported upstream fixes", () => {
 	it("non-streaming fallback: a whole assistant message under a new id after a stalled stream reaches pi, abandoned blocks dropped", async () => {
