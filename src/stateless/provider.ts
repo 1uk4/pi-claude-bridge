@@ -8,10 +8,11 @@
 //                                      real results, prompt = user text after them or CONTINUE_PROMPT
 //   transcript ends in user text    -> resume the file, prompt = that text
 //   no file yet                     -> build it from the transcript with cc-session-io
+//   no history, conversation on file -> throwaway session, the file is left alone
 //
 // Every tool call is denied by a PreToolUse hook: pi runs the tools, never Claude Code.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, utimesSync } from "node:fs";
 import { dirname } from "node:path";
 import { query as sdkQuery, type Options } from "@anthropic-ai/claude-agent-sdk";
@@ -28,7 +29,7 @@ import { BridgeError, roundError } from "./errors.js";
 import { makeGuard, type Guard } from "./guard.js";
 import { patchToolResults } from "./patch.js";
 import { CONTINUE_PROMPT, planRound } from "./plan.js";
-import { createLocks, logicalFromMessages, removeSessionFiles, sweepIdle, verifyAgainst } from "./store.js";
+import { createLocks, firstUserDigest, holdsConversation, logicalFromMessages, removeSessionFiles, saveFirstUser, sweepIdle, verifyAgainst } from "./store.js";
 
 export type QueryFn = (args: { prompt: string | AsyncIterable<any>; options: Options }) => AsyncIterable<any> & { close?: () => void };
 
@@ -61,7 +62,7 @@ export interface StatelessStreamOptions {
 	patchHook?: () => void;
 }
 
-interface RoundLog { sessionId: string; promptKind: string; firstEventMs: number | undefined; stopReason: string | undefined; kill: "idle" | "round" | undefined; errorClass?: string; raw?: string; rateLimit?: { status?: string; overageInUse?: boolean } }
+interface RoundLog { sessionId: string; promptKind: string; firstEventMs: number | undefined; stopReason: string | undefined; kill: "idle" | "round" | undefined; errorClass?: string; raw?: string; rateLimit?: { status?: string; overageInUse?: boolean }; throwawayId?: string }
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
 export const DEFAULT_ROUND_TIMEOUT_MS = 600_000;
@@ -117,6 +118,8 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 		const round: RoundLog = { sessionId: "", promptKind: "", firstEventMs: undefined, stopReason: undefined, kill: undefined };
 		let guard: Guard | undefined;
 		let release: (() => void) | undefined;
+		let scratch: string | undefined; // file of a throwaway session, removed when the round ends
+		const throwawayFields = () => round.throwawayId ? { throwaway: true, throwawayId: round.throwawayId } : {};
 		let signalAbort!: () => void;
 		const abortedP = new Promise<void>((r) => { signalAbort = r; });
 		options?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -147,13 +150,31 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 				const effort = effortFor(model, options?.reasoning);
 				const thinking = thinkingFor(model, options?.reasoning);
 
-				// One round at a time per session: verify, patch and the query itself.
-				// An abort while waiting must end this round now, not when the holder finishes.
-				const held = lock(sid);
-				release = held.cancel;
-				await Promise.race([held.acquired, abortedP]);
-				if (aborted) return fail("aborted", "aborted");
+				// A request with no history (a summary call) under the id of an established conversation must
+				// leave that file alone: it runs as a throwaway session and needs no lock. A short file is
+				// still replaced, so that a new first message cannot later be resumed as the old one.
+				// The sweep goes first, so that it cannot change the answer afterwards.
 				sweep();
+				const isSideCall = () => !plan.importable.length && holdsConversation(path);
+				let sideCall = isSideCall();
+				if (!sideCall) {
+					// One round at a time per session: verify, patch and the query itself.
+					// An abort while waiting must end this round now, not when the holder finishes.
+					const held = lock(sid);
+					release = held.cancel;
+					await Promise.race([held.acquired, abortedP]);
+					if (aborted) return fail("aborted", "aborted");
+					// A round this one waited for may have written the conversation.
+					sideCall = isSideCall();
+				}
+				let runId = sid;
+				if (sideCall) {
+					release?.();
+					runId = randomUUID();
+					round.throwawayId = runId;
+					scratch = fileFor(runId);
+					dbg(`session ${sid}: request without history, file kept, running as throwaway ${runId}`);
+				}
 
 				const { anthropicMessages, sanitizedIds } = plan.importable.length
 					? convertPiMessages(plan.importable, toolNames)
@@ -171,10 +192,11 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 
 				let prompt: string | AsyncIterable<any>;
 				let resume = false;
-				if (existsSync(path)) {
+				const firstUser = firstUserDigest(context.messages);
+				if (!scratch && existsSync(path)) {
 					const mapId = (id: string) => sanitizedIds.get(id) ?? id;
 					const resultIds = [...plan.results.keys()].map(mapId);
-					let reason = verifyAgainst(path, logicalFromMessages(repairToolPairing(anthropicMessages as any) as any, mapId), resultIds);
+					let reason = verifyAgainst(path, logicalFromMessages(repairToolPairing(anthropicMessages as any) as any, mapId), resultIds, firstUser);
 					if (!reason && plan.results.size) {
 						try {
 							const patched = patchToolResults(path, new Map([...plan.results].map(([k, v]) => [mapId(k), v])), { requireAll: true, beforeRename: opts.patchHook });
@@ -184,15 +206,17 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 					}
 					if (!reason) { try { const t = new Date(now()); utimesSync(path, t, t); } catch { /* sweep guard only */ } }
 					resume = reason ? rebuild(reason) : true;
-				} else {
+				} else if (!scratch) {
 					// Missing file is normal (first round, sweep, forget): build it from the transcript.
 					resume = build();
 				}
+				// Written every round, which also keeps it as young as the file for the sweep.
+				if (!scratch) { try { saveFirstUser(path, firstUser); } catch (e: any) { dbg(`first-message digest not saved: ${e?.message ?? e}`); } }
 				if (plan.promptContent) {
 					// Images in the current user message: streaming input with ONE user message, then the generator ends.
 					const content = plan.promptContent;
 					prompt = (async function* () {
-						yield { type: "user" as const, message: { role: "user" as const, content }, parent_tool_use_id: null, session_id: sid };
+						yield { type: "user" as const, message: { role: "user" as const, content }, parent_tool_use_id: null, session_id: runId };
 					})();
 				} else prompt = plan.promptText ?? (opts.continuePrompt ?? CONTINUE_PROMPT);
 
@@ -208,7 +232,8 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 					cwd: opts.sessionDir,
 					env: childEnv(opts.env),
 					model: opts.cliModelId?.(model) ?? model.id,
-					...(resume ? { resume: sid } : { sessionId: sid }),
+					...(resume ? { resume: sid } : { sessionId: runId }),
+					...(scratch ? { persistSession: false } : {}),
 					maxTurns: 1,
 					tools: [],
 					...(mcpServers ? { mcpServers } : {}),
@@ -228,7 +253,7 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 					stderr: (data: string) => { for (const line of data.split(/\r?\n/)) if (line) dbg({ event: "cli_stderr", sessionId: sid, line }); },
 					...(opts.pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable: opts.pathToClaudeCodeExecutable } : {}),
 				};
-				dbg({ event: "round_start", sessionId: sid, piSessionId, promptKind: round.promptKind, resume, model: options2.model, effort: effort ?? null, tools: tools.length });
+				dbg({ event: "round_start", sessionId: sid, piSessionId, promptKind: round.promptKind, resume, model: options2.model, effort: effort ?? null, tools: tools.length, ...throwawayFields() });
 				guard = makeGuard(opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS, opts.roundTimeoutMs ?? DEFAULT_ROUND_TIMEOUT_MS, (kind, ms) => {
 					round.kill = kind;
 					dbg({ event: "timeout", sessionId: sid, reason: kind, ms, afterMs: Date.now() - t0 });
@@ -245,12 +270,13 @@ export function createStatelessStreams(opts: StatelessStreamOptions) {
 				guard?.dispose();
 				killQuery(); // no-op once the query finished or was killed; stops it on any other exit
 				options?.signal?.removeEventListener("abort", onAbort);
+				if (scratch) { try { removeSessionFiles(scratch); } catch (e: any) { dbg(`throwaway cleanup failed: ${e?.message ?? e}`); } }
 				dbg({
 					event: "round_end", sessionId: round.sessionId, promptKind: round.promptKind,
 					ok: output.stopReason !== "error" && output.stopReason !== "aborted", stopReason: output.stopReason,
 					sdkStopReason: round.stopReason ?? null, firstEventMs: round.firstEventMs ?? null, endMs: Date.now() - t0,
 					usage: { input: output.usage.input, output: output.usage.output, cacheRead: output.usage.cacheRead, cacheWrite: output.usage.cacheWrite },
-					kill: round.kill ?? null, error: output.errorMessage ?? null, errorClass: round.errorClass ?? null, errorRaw: round.raw ?? null, rateLimit: round.rateLimit ?? null,
+					kill: round.kill ?? null, error: output.errorMessage ?? null, errorClass: round.errorClass ?? null, errorRaw: round.raw ?? null, rateLimit: round.rateLimit ?? null, ...throwawayFields(),
 				});
 				release?.();
 			}

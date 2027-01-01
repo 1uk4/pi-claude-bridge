@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Fix: stateless summary calls keep the session file** — a request with no history (such as a compaction summary) sent under a conversation's own session id replaced that conversation's file. It now runs as a throwaway session that is not persisted, so the next message does not wait for a running summary, and rounds before the compaction is applied no longer rebuild. Applying it still rebuilds, also when only the first message changes: a digest of that message is now kept beside the session file.
 - **Fix: stateless child env flags (upstream #145)** — the Claude Code child no longer inserts "Continue from where you left off." on every resumed tool round or the "user hasn't heard from you" reminder, and keeps MCP tool descriptions up to 16384 characters instead of 4096.
 - **Fix: thinking off in the stateless provider (upstream #152)** — with no pi reasoning level, pass `thinking: { type: "disabled" }` for reasoning models (not when the model's `thinkingLevelMap.off` is null), so Claude Code no longer thinks by default.
 - **Fix: empty tool results in the stateless provider (upstream #227)** — an empty result becomes `Command failed with no output` (error) or `(<tool> completed with no output)`, avoiding an API 400 on errored empty results; resumed and rebuilt sessions write identical text.
